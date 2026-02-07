@@ -11,6 +11,7 @@ Usage:
     python3 generate.py --reset      # Clear used-sample tracking and regenerate
     python3 generate.py --dry-run    # Preview selections without writing files
     python3 generate.py --list-used  # Show all previously used samples
+    python3 generate.py --clear      # Delete all CM presets and imported samples
 
 Requires: duckdb CLI (brew install duckdb)
 """
@@ -116,44 +117,69 @@ def select_library(libraries):
     print(f"  Library: {lib['name']}")
     return lib
 
+# All known Sononym categories grouped by family
+ALL_TONE = [
+    "Tone Pads & Textures", "Tone Leads & MidHiKeys", "Tone Bass & LowKeys",
+    "Tone Blips & HighKeys", "Tone Triangles & Bells", "Tone Stabs & Orch. Hits",
+    "Tone Voice & Acapella",
+]
+ALL_PERC = [
+    "Perc Metal Hits", "Perc Toms", "Perc Wood Hits", "Perc Bongos & Congas",
+    "Perc Kicks", "Perc Snares", "Perc Claps", "Perc Hats & Shakers",
+    "Perc Cymbal Crashes", "Perc Cymbal Rides", "Perc Snips & Snaps",
+    "Perc Vibraslap & Guiro", "Perc Vinyl Scratches", "Perc Zaps & Blips",
+]
+ALL_FX = [
+    "XFX Sweeps & Lasers", "XFX Noise & Distortion", "XFX Nature & Athmospheric",
+    "XFX Whooshes & Whips", "XFX Breaks & Smashes", "XFX Cracks & Rustle",
+    "XFX Explosions & Shots",
+]
+
 # Sononym category → Gyro template mapping
-# Each Gyro slot type maps to which Sononym categories are eligible
+# "sononym" = preferred categories, "broad" = fallback family
 CATEGORY_MAP = {
     "Pad": {
         "sononym": ["Tone Pads & Textures"],
+        "broad": ALL_TONE,
         "min_length": 2.0,
         "prefer_harmonic": True,
     },
     "Keys": {
         "sononym": ["Tone Leads & MidHiKeys"],
+        "broad": ALL_TONE,
         "min_length": 0.5,
         "max_brightness": 0.6,
         "prefer_harmonic": True,
     },
     "Lead": {
         "sononym": ["Tone Leads & MidHiKeys", "Tone Blips & HighKeys"],
+        "broad": ALL_TONE,
         "min_length": 0.5,
         "min_brightness": 0.3,
         "prefer_harmonic": True,
     },
     "Bass": {
         "sononym": ["Tone Bass & LowKeys"],
+        "broad": ALL_TONE,
         "min_length": 0.3,
         "prefer_harmonic": True,
     },
     "Pluck": {
         "sononym": ["Tone Triangles & Bells", "Tone Leads & MidHiKeys"],
+        "broad": ALL_TONE,
         "min_length": 0.3,
         "max_length": 6.0,
         "prefer_harmonic": True,
     },
     "Synth": {
         "sononym": ["Tone Leads & MidHiKeys", "Tone Stabs & Orch. Hits"],
+        "broad": ALL_TONE,
         "min_length": 0.5,
         "prefer_harmonic": True,
     },
     "Vocal": {
         "sononym": ["Tone Voice & Acapella"],
+        "broad": ALL_TONE,
         "min_length": 1.0,
     },
     "Percussion": {
@@ -161,6 +187,7 @@ CATEGORY_MAP = {
             "Perc Metal Hits", "Perc Toms", "Perc Wood Hits",
             "Perc Bongos & Congas",
         ],
+        "broad": ALL_PERC,
         "min_length": 0.2,
         "max_length": 4.0,
     },
@@ -169,6 +196,7 @@ CATEGORY_MAP = {
             "XFX Sweeps & Lasers", "XFX Noise & Distortion",
             "XFX Nature & Athmospheric", "XFX Whooshes & Whips",
         ],
+        "broad": ALL_FX,
         "min_length": 0.5,
     },
 }
@@ -220,20 +248,23 @@ def generate_preset_name(seed_index, used_names):
     return f"preset_{seed_index}"
 
 
-# 10 instrument recipes: (category_folder, [slot1_type, slot2_type, slot3_type, slot4_type])
+# Preset output folder (all generated presets land here)
+CM_FOLDER = "CM"
+
+# 10 instrument recipes: [slot1_type, slot2_type, slot3_type, slot4_type]
 # Each recipe defines what kind of sample goes in each of the 4 sound slots.
 # Names are generated deterministically at runtime.
 RECIPES = [
-    ("Pads",    ["Pad", "Pad", "Keys", "Vocal"]),
-    ("Bass",    ["Bass", "Synth", "Pad", "FX"]),
-    ("Keys",    ["Keys", "Pluck", "Keys", "Pad"]),
-    ("Leads",   ["Lead", "Synth", "Bass", "FX"]),
-    ("Organic", ["Vocal", "Pad", "Pluck", "Percussion"]),
-    ("Synth",   ["Synth", "Bass", "Lead", "Percussion"]),
-    ("FX",      ["FX", "Pad", "Lead", "FX"]),
-    ("Pads",    ["Pad", "Keys", "Vocal", "Pluck"]),
-    ("Bass",    ["Bass", "Lead", "Synth", "Percussion"]),
-    ("Keys",    ["Pluck", "Pluck", "Pad", "Keys"]),
+    ["Pad", "Pad", "Keys", "Vocal"],
+    ["Bass", "Synth", "Pad", "FX"],
+    ["Keys", "Pluck", "Keys", "Pad"],
+    ["Lead", "Synth", "Bass", "FX"],
+    ["Vocal", "Pad", "Pluck", "Percussion"],
+    ["Synth", "Bass", "Lead", "Percussion"],
+    ["FX", "Pad", "Lead", "FX"],
+    ["Pad", "Keys", "Vocal", "Pluck"],
+    ["Bass", "Lead", "Synth", "Percussion"],
+    ["Pluck", "Pluck", "Pad", "Keys"],
 ]
 
 # Chord progressions (7 chords × 6 notes = 42 entries)
@@ -290,43 +321,20 @@ def query_sononym(sql):
         return []
 
 
-def find_samples_for_slot(slot_type, used_files, count=5):
-    """Query Sononym to find candidate samples for a given Gyro slot type.
-
-    Returns a list of dicts with keys: filename, base_note, brightness,
-    harmonicity, noisiness, length, categories.
-    """
-    cfg = CATEGORY_MAP[slot_type]
-    sononym_cats = cfg["sononym"]
-
-    # Build category filter: primary category must be one of the target categories
+def _build_query(categories, used_files, min_len, max_len, harmonic_bonus,
+                  brightness_filter, count):
+    """Build a sample search SQL query."""
     cat_conditions = " OR ".join(
-        f"categories_VS[1] = '{cat}'" for cat in sononym_cats
+        f"categories_VS[1] = '{cat}'" for cat in categories
     )
-
-    # Build exclusion list for already-used files
     exclude_clause = ""
     if used_files:
         escaped = [f.replace("'", "''") for f in used_files]
-        # Limit IN clause size to avoid query length issues
         batch = escaped[:2000]
         in_list = ",".join(f"'{f}'" for f in batch)
         exclude_clause = f"AND filename NOT IN ({in_list})"
 
-    min_len = cfg.get("min_length", 0.5)
-    max_len = cfg.get("max_length", 10.0)
-
-    # Scoring: prefer samples with high confidence in their primary category,
-    # good pitch detection, and appropriate perceptual features.
-    harmonic_bonus = "harmonicity_R * 2" if cfg.get("prefer_harmonic") else "0"
-
-    brightness_filter = ""
-    if "min_brightness" in cfg:
-        brightness_filter += f"AND brightness_R >= {cfg['min_brightness']} "
-    if "max_brightness" in cfg:
-        brightness_filter += f"AND brightness_R <= {cfg['max_brightness']} "
-
-    sql = f"""
+    return f"""
         SELECT
             filename,
             base_note_R as base_note,
@@ -342,9 +350,6 @@ def find_samples_for_slot(slot_type, used_files, count=5):
              - noisiness_R * 0.5) as score
         FROM assets
         WHERE status = 'succeeded'
-          AND classes_VS[1] = 'OneShot'
-          AND file_bit_depth_R = 24
-          AND file_sample_rate_R = 44100
           AND file_length_R BETWEEN {min_len} AND {max_len}
           AND len(categories_VS) > 0
           AND ({cat_conditions})
@@ -353,11 +358,10 @@ def find_samples_for_slot(slot_type, used_files, count=5):
         ORDER BY score DESC
         LIMIT {count * 3};
     """
-    rows = query_sononym(sql)
-    if not rows:
-        return []
 
-    # Deduplicate by base directory (avoid picking 5 samples from same instrument)
+
+def _dedupe_results(rows, count):
+    """Pick top candidates, avoiding multiple from the same directory."""
     seen_dirs = set()
     selected = []
     for row in rows:
@@ -368,8 +372,55 @@ def find_samples_for_slot(slot_type, used_files, count=5):
         selected.append(row)
         if len(selected) >= count:
             break
-
     return selected
+
+
+def find_samples_for_slot(slot_type, used_files, count=5):
+    """Query Sononym to find candidate samples for a given Gyro slot type.
+
+    Cascading search: preferred categories → broad family → anything.
+    Never returns empty if the library has samples.
+    """
+    cfg = CATEGORY_MAP[slot_type]
+    min_len = cfg.get("min_length", 0.5)
+    max_len = cfg.get("max_length", 10.0)
+    harmonic_bonus = "harmonicity_R * 2" if cfg.get("prefer_harmonic") else "0"
+
+    brightness_filter = ""
+    if "min_brightness" in cfg:
+        brightness_filter += f"AND brightness_R >= {cfg['min_brightness']} "
+    if "max_brightness" in cfg:
+        brightness_filter += f"AND brightness_R <= {cfg['max_brightness']} "
+
+    # Pass 1: preferred categories with all filters
+    sql = _build_query(cfg["sononym"], used_files, min_len, max_len,
+                       harmonic_bonus, brightness_filter, count)
+    rows = query_sononym(sql)
+    result = _dedupe_results(rows, count) if rows else []
+    if result:
+        return result
+
+    # Pass 2: broad family, drop brightness filter
+    sql = _build_query(cfg["broad"], used_files, min_len, max_len,
+                       harmonic_bonus, "", count)
+    rows = query_sononym(sql)
+    result = _dedupe_results(rows, count) if rows else []
+    if result:
+        return result
+
+    # Pass 3: broad family, drop length constraints too
+    sql = _build_query(cfg["broad"], used_files, 0.1, 30.0,
+                       harmonic_bonus, "", count)
+    rows = query_sononym(sql)
+    result = _dedupe_results(rows, count) if rows else []
+    if result:
+        return result
+
+    # Pass 4: anything in the library
+    all_cats = ALL_TONE + ALL_PERC + ALL_FX
+    sql = _build_query(all_cats, used_files, 0.1, 30.0, "0", "", count)
+    rows = query_sononym(sql)
+    return _dedupe_results(rows, count) if rows else []
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -798,6 +849,7 @@ def main():
     parser.add_argument("--reset", action="store_true", help="Clear used-sample tracking")
     parser.add_argument("--dry-run", action="store_true", help="Preview selections without writing files")
     parser.add_argument("--list-used", action="store_true", help="Show all previously used samples")
+    parser.add_argument("--clear", action="store_true", help="Delete all CM presets and imported samples")
     args = parser.parse_args()
 
     # Select Sononym library
@@ -819,6 +871,35 @@ def main():
         sys.exit(1)
 
     state = load_state()
+
+    # ── --clear: wipe all CM presets + imported samples ──
+    if args.clear:
+        cm_dir = GYRO_PRESETS / "instrument" / CM_FOLDER
+        removed_presets = 0
+        if cm_dir.exists():
+            for f in cm_dir.glob("*.json"):
+                f.unlink()
+                removed_presets += 1
+            # Remove the folder if empty
+            try:
+                cm_dir.rmdir()
+            except OSError:
+                pass
+        # Remove imported samples tracked in state
+        removed_samples = 0
+        for preset_path in state.get("presets_created", []):
+            pp = Path(preset_path)
+            if pp.exists():
+                pp.unlink()
+                removed_presets += 1
+        for sample_file in list(GYRO_SAMPLES.glob("*")):
+            sample_file.unlink()
+            removed_samples += 1
+        state = {"used_files": [], "presets_created": []}
+        save_state(state)
+        print(f"Cleared {removed_presets} presets, {removed_samples} sample files.")
+        print("State reset.")
+        return
 
     if args.reset:
         state = {"used_files": [], "presets_created": []}
@@ -853,10 +934,10 @@ def main():
     print(f"  Used samples (prior): {len(used_files)}")
     print()
 
-    for ri, (category, slot_types) in enumerate(recipes):
+    for ri, slot_types in enumerate(recipes):
         recipe_name = generate_preset_name(name_seed_base + ri, used_names)
         used_names.add(recipe_name)
-        print(f"── {recipe_name} ({category}) ──")
+        print(f"── {recipe_name} ──")
 
         # Gather samples for each slot
         slot_data = []  # [(mapping_json, src_path, slot_type), ...]
@@ -865,7 +946,7 @@ def main():
         for i, slot_type in enumerate(slot_types):
             candidates = find_samples_for_slot(slot_type, used_files, count=3)
             if not candidates:
-                print(f"  [!] No {slot_type} samples available (pool exhausted). Skipping preset.")
+                print(f"  [!] Library exhausted — no samples left. Skipping preset.")
                 failed = True
                 break
 
@@ -887,7 +968,6 @@ def main():
             # Clamp rootKey to valid MIDI range
             root_key = max(0, min(127, round(root_key)))
 
-            categories_str = pick.get("categories", "?")
             print(f"  s{i+1} [{slot_type:10s}]: {display_name}")
             print(f"       {Path(pick['filename']).name[:60]}")
             print(f"       note={root_key}  len={pick.get('length', 0):.1f}s  bright={pick.get('brightness', 0):.2f}  harm={pick.get('harmonicity', 0):.2f}")
@@ -906,7 +986,7 @@ def main():
             continue
 
         if args.dry_run:
-            print(f"  [dry-run] Would create: {category}/{recipe_name}.json\n")
+            print(f"  [dry-run] Would create: {CM_FOLDER}/{recipe_name}.json\n")
             continue
 
         # Build sound slots
@@ -918,8 +998,8 @@ def main():
         chords = CHORD_BANKS[created % len(CHORD_BANKS)]
 
         # Build and write the instrument preset
-        instrument = build_instrument(recipe_name, category, sound_slots, chords)
-        out_dir = GYRO_PRESETS / "instrument" / category
+        instrument = build_instrument(recipe_name, CM_FOLDER, sound_slots, chords)
+        out_dir = GYRO_PRESETS / "instrument" / CM_FOLDER
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / f"{recipe_name}.json"
 
