@@ -30,13 +30,89 @@ from pathlib import Path
 # CONFIGURATION
 # ═══════════════════════════════════════════════════════════════════════════
 
-SAMPLES_LIB = Path.home() / "~Music/Lib/~Samples"
-SONONYM_DB = SAMPLES_LIB / "sononym.db"
+SONONYM_SETTINGS = Path.home() / "Library/Application Support/Sononym/1.6.4/settings.json"
 GYRO_DIR = Path.home() / "Documents/10K/Gyro"
 GYRO_SAMPLES = GYRO_DIR / "samples"
 GYRO_PRESETS = GYRO_DIR / "presets"
 STATE_FILE = Path(__file__).parent / "state.json"
 DUCKDB_BIN = "duckdb"
+
+# Set at runtime via library selection
+SAMPLES_LIB = None
+SONONYM_DB = None
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# LIBRARY SELECTION
+# ═══════════════════════════════════════════════════════════════════════════
+
+def get_sononym_libraries():
+    """Read library locations from Sononym settings.json."""
+    if not SONONYM_SETTINGS.exists():
+        return []
+    with open(SONONYM_SETTINGS) as f:
+        settings = json.load(f)
+    return settings.get("libraryLocations", [])
+
+
+def select_library(libraries):
+    """Interactive arrow-key library selector. Returns selected library dict."""
+    import termios, tty
+
+    if len(libraries) == 1:
+        print(f"  Library: {libraries[0]['name']}")
+        return libraries[0]
+
+    selected = len(libraries) - 1  # default to last
+    menu_lines = len(libraries) + 2  # items + blank + hint
+
+    def draw(first=False):
+        if not first:
+            sys.stdout.write(f"\033[{menu_lines}A")
+        buf = []
+        for i, lib in enumerate(libraries):
+            name = lib["name"]
+            path = lib["path"]
+            if i == selected:
+                buf.append(f"  \033[1m▸ {name}\033[0m  \033[2m{path}\033[0m\033[K")
+            else:
+                buf.append(f"    {name}  \033[2m{path}\033[0m\033[K")
+        buf.append("\033[K")
+        buf.append("  ↑/↓ select · Enter confirm\033[K")
+        sys.stdout.write("\r\n".join(buf) + "\r\n")
+        sys.stdout.flush()
+
+    sys.stdout.write("Select Sononym library:\r\n\r\n")
+    sys.stdout.flush()
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        draw(first=True)
+        while True:
+            ch = sys.stdin.read(1)
+            if ch in ("\r", "\n"):
+                break
+            if ch == "\x03":
+                raise KeyboardInterrupt
+            if ch == "\x1b":
+                if sys.stdin.read(1) == "[":
+                    a = sys.stdin.read(1)
+                    if a == "A":
+                        selected = (selected - 1) % len(libraries)
+                    elif a == "B":
+                        selected = (selected + 1) % len(libraries)
+                    draw()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    # Clean up menu, show final pick
+    up = menu_lines + 2
+    sys.stdout.write(f"\033[{up}A\033[J")
+    lib = libraries[selected]
+    print(f"  Library: {lib['name']}")
+    return lib
 
 # Sononym category → Gyro template mapping
 # Each Gyro slot type maps to which Sononym categories are eligible
@@ -705,6 +781,16 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Preview selections without writing files")
     parser.add_argument("--list-used", action="store_true", help="Show all previously used samples")
     args = parser.parse_args()
+
+    # Select Sononym library
+    global SAMPLES_LIB, SONONYM_DB
+    libraries = get_sononym_libraries()
+    if not libraries:
+        print("Error: No Sononym libraries found in settings.", file=sys.stderr)
+        sys.exit(1)
+    lib = select_library(libraries)
+    SONONYM_DB = Path(lib["path"])
+    SAMPLES_LIB = SONONYM_DB.parent
 
     # Verify dependencies
     if not SONONYM_DB.exists():
