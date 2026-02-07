@@ -16,6 +16,7 @@ Requires: duckdb CLI (brew install duckdb)
 """
 
 import argparse
+import atexit
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ import shutil
 import string
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -253,11 +255,27 @@ CHORD_BANKS = [
 # SONONYM QUERIES
 # ═══════════════════════════════════════════════════════════════════════════
 
+_DB_TEMPFILE = None
+
+def _get_db_copy():
+    """Return path to a temp copy of the Sononym DB (avoids lock conflicts)."""
+    global _DB_TEMPFILE
+    if _DB_TEMPFILE and Path(_DB_TEMPFILE).exists():
+        return _DB_TEMPFILE
+    fd, path = tempfile.mkstemp(suffix=".db", prefix="sononym_")
+    os.close(fd)
+    shutil.copy2(str(SONONYM_DB), path)
+    _DB_TEMPFILE = path
+    atexit.register(lambda: os.unlink(path) if os.path.exists(path) else None)
+    return path
+
+
 def query_sononym(sql):
-    """Execute a read-only DuckDB query and return rows as list of dicts."""
+    """Execute a read-only DuckDB query on a temp copy of the DB."""
     try:
+        db_path = _get_db_copy()
         result = subprocess.run(
-            [DUCKDB_BIN, str(SONONYM_DB), "-readonly", "-json", sql],
+            [DUCKDB_BIN, db_path, "-readonly", "-json", sql],
             capture_output=True, text=True, timeout=30,
         )
         if result.returncode != 0:
